@@ -287,3 +287,12 @@ def test_park_preview_switches_to_fallback_without_a_retry_delay(monkeypatch, tm
   assert freed == ["ioniq5-texture"]
   assert renderer._park_model_texture == "ev6-texture"
   assert renderer._park_model_key == "ev6"
+
+
+def test_grandeur_screens_are_used_only_for_its_fingerprint():
+  import cluster_grandeur
+  state = standby_state()
+  assert cluster_grandeur.is_grandeur(replace(state, car_fingerprint="HYUNDAI_AZERA_HEV_6TH_GEN"))
+  assert not cluster_grandeur.is_grandeur(replace(state, car_fingerprint="KIA_EV6"))
+  assert (cluster_grandeur.IMAGE_DIR / "grandeur_park.png").is_file()
+  assert (cluster_grandeur.IMAGE_DIR / "grandeur_top.png").is_file()

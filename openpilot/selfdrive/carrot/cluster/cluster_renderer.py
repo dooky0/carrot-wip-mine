@@ -104,6 +104,7 @@ from cluster_scene import (
     cluster_scene_state_key,
 )
 from cluster_system_monitor import SystemStats, SystemStatsSampler
+import cluster_grandeur
 from cluster_vehicle_models import ego_model_name
 from cluster_utils import blink_visible, clamp
 
@@ -1930,6 +1931,7 @@ class ClusterUiRenderer:
         return self._park_vehicle_model, "ev6"
 
     def _close_park_textures(self) -> None:
+        cluster_grandeur.unload(getattr(self, "_grandeur_textures", {}))
         textures = list(self._ev6_park_textures or ())
         if self._park_model_texture is not None:
             textures.append(self._park_model_texture)
@@ -2206,7 +2208,15 @@ class ClusterUiRenderer:
                 rl.draw_ellipse(int(car_cx), int(car_bottom - 10), int(330 * k), int(30 * k),
                                 rl.Color(0, 0, 0, 8 if theme.is_dark else 7))
             texture = self._park_model_texture
-            if ego_model_name(state.car_fingerprint) == "ev6":
+            grandeur = None
+            if cluster_grandeur.is_grandeur(state):
+                grandeur = cluster_grandeur.texture(self._grandeur_cache(), "grandeur_park.png")
+            if grandeur is not None:
+                texture = grandeur
+                car_h = min(car_h, cluster_grandeur.PARK_MAX_WIDTH * texture.height / texture.width)
+                if theme.is_dark:
+                    cluster_grandeur.backlight(car_cx, car_bottom - car_h / 2, 440, car_h * 0.62)
+            elif ego_model_name(state.car_fingerprint) == "ev6":
                 texture = self._ev6_park_car_texture(theme.is_dark) or texture
             if texture is not None:
                 car_w = car_h * texture.width / max(1, texture.height)
@@ -2259,13 +2269,20 @@ class ClusterUiRenderer:
             self._ev6_reverse_off = os.path.exists(EV6_REVERSE_SCREEN_OFF_FLAG)
         return not self._ev6_reverse_off
 
+    def _grandeur_cache(self) -> dict:
+        if not hasattr(self, "_grandeur_textures"):
+            self._grandeur_textures: dict = {}
+        return self._grandeur_textures
+
     @staticmethod
-    def ev6_reverse_path(steering_angle_deg: float) -> list[tuple[float, float, float]]:
+    def ev6_reverse_path(steering_angle_deg: float, steer_ratio: float = EV6_REVERSE_STEER_RATIO,
+                         wheelbase_m: float = EV6_REVERSE_WHEELBASE_M,
+                         rear_axle_y_m: float = EV6_REVERSE_REAR_AXLE_Y_M) -> list[tuple[float, float, float]]:
         # Rear-axle path while reversing (kinematic bicycle model): x right, y forward, heading clockwise from +y.
         # Positive steering angle = wheel turned left, which swings the rear to the car's left.
-        curvature = math.tan(math.radians(steering_angle_deg / EV6_REVERSE_STEER_RATIO)) / EV6_REVERSE_WHEELBASE_M
+        curvature = math.tan(math.radians(steering_angle_deg / steer_ratio)) / wheelbase_m
         step = EV6_REVERSE_PATH_LENGTH_M / EV6_REVERSE_PATH_STEPS
-        x, y, heading = 0.0, EV6_REVERSE_REAR_AXLE_Y_M, 0.0
+        x, y, heading = 0.0, rear_axle_y_m, 0.0
         points = []
         for _ in range(EV6_REVERSE_PATH_STEPS + 1):
             points.append((x, y, heading))
@@ -2301,7 +2318,7 @@ class ClusterUiRenderer:
 
     def _ev6_prepare_reverse_sprite(self, state: ClusterUiState) -> None:
         """Build the selected car sprite outside the frame target; own every temporary GPU object."""
-        if not self._ev6_reverse_screen_active(state):
+        if not self._ev6_reverse_screen_active(state) or cluster_grandeur.is_grandeur(state):
             return
         model, name = self._ego_model(ego_model_name(state.car_fingerprint))
         key = (name, self.width, self.height)
@@ -2372,12 +2389,22 @@ class ClusterUiRenderer:
         steering_deg = float(getattr(state, "steering_angle_deg", None) or 0.0)
         left_bsd = bool(getattr(state, "left_blindspot", False))
         right_bsd = bool(getattr(state, "right_blindspot", False))
-        points = self.ev6_reverse_path(steering_deg)
+        grandeur = cluster_grandeur.is_grandeur(state)
+        if grandeur:
+            points = self.ev6_reverse_path(steering_deg, cluster_grandeur.STEER_RATIO,
+                                           cluster_grandeur.WHEELBASE_M, cluster_grandeur.REAR_AXLE_Y_M)
+            mark_args = (cluster_grandeur.REAR_AXLE_Y_M - cluster_grandeur.REAR_BUMPER_Y_M,)
+        else:
+            points = self.ev6_reverse_path(steering_deg)
+            mark_args = ()
         accent = colors["accent"]
         warn = EV6_REVERSE_WARN
 
         camera = self._ev6_reverse_camera()
-        sprite = getattr(self, "_ev6_reverse_sprite", None)
+        if grandeur:
+            sprite = cluster_grandeur.reverse_sprite(self._grandeur_cache(), camera, int(self.width), int(self.height))
+        else:
+            sprite = getattr(self, "_ev6_reverse_sprite", None)
 
         def side(point, offset, z):
             px, py, heading = point
@@ -2387,7 +2414,10 @@ class ClusterUiRenderer:
             for tri in ((a, b, c), (a, c, d), (a, c, b), (a, d, c)):  # both windings: no culling surprises
                 rl.draw_triangle_3d(*tri, color)
 
-        half_w = EV6_REVERSE_HALF_WIDTH_M
+        half_w = cluster_grandeur.HALF_WIDTH_M if grandeur else EV6_REVERSE_HALF_WIDTH_M
+        if grandeur and dark and sprite:
+            _, (car_x, car_y, car_w, car_h) = sprite
+            cluster_grandeur.backlight(car_x + car_w / 2, car_y + car_h / 2, car_w * 0.66, car_h * 0.82)
         rl.begin_mode_3d(camera)
         try:
             fill = rl.Color(*accent, 46 if dark else 34)
@@ -2399,7 +2429,7 @@ class ClusterUiRenderer:
                     quad(side(a, offset - 0.07, 0.02), side(a, offset + 0.07, 0.02),
                          side(b, offset + 0.07, 0.02), side(b, offset - 0.07, 0.02), line)
             for distance_m, color in EV6_REVERSE_MARKS:
-                point = points[self._ev6_reverse_mark_index(distance_m)]
+                point = points[self._ev6_reverse_mark_index(distance_m, *mark_args)]
                 ahead_x, ahead_y = -math.sin(point[2]) * 0.12, -math.cos(point[2]) * 0.12
                 a, b = side(point, -half_w - 0.05, 0.03), side(point, half_w + 0.05, 0.03)
                 quad(a, b, rl.Vector3(b.x + ahead_x, b.y + ahead_y, 0.03), rl.Vector3(a.x + ahead_x, a.y + ahead_y, 0.03),
@@ -2423,7 +2453,7 @@ class ClusterUiRenderer:
 
         mark_labels = []
         for distance_m, _color in EV6_REVERSE_MARKS:
-            point = points[self._ev6_reverse_mark_index(distance_m)]
+            point = points[self._ev6_reverse_mark_index(distance_m, *mark_args)]
             screen = rl.get_world_to_screen_ex(side(point, -half_w - 0.45, 0.0), camera, int(self.width), int(self.height))
             mark_labels.append((f"{distance_m:.0f}m", screen.x / sx, screen.y / sy))
 
@@ -2463,8 +2493,8 @@ class ClusterUiRenderer:
             rl.rl_pop_matrix()
 
     @staticmethod
-    def _ev6_reverse_mark_index(distance_m: float) -> int:
-        travelled = distance_m + EV6_REVERSE_REAR_AXLE_Y_M - EV6_REVERSE_REAR_BUMPER_Y_M  # metres behind the bumper
+    def _ev6_reverse_mark_index(distance_m: float, rear_overhang_m: float = EV6_REVERSE_REAR_AXLE_Y_M - EV6_REVERSE_REAR_BUMPER_Y_M) -> int:
+        travelled = distance_m + rear_overhang_m  # metres behind the bumper
         return max(0, min(EV6_REVERSE_PATH_STEPS, int(round(travelled / EV6_REVERSE_PATH_LENGTH_M * EV6_REVERSE_PATH_STEPS))))
 
     def _prepare_trip_report_cache(self, state: ClusterUiState, now: float | None = None) -> None:
