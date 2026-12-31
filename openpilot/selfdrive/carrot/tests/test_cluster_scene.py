@@ -1139,3 +1139,15 @@ def test_usb_path_reaches_the_lane_end_past_a_lead_vehicle():
                          detected_vehicles=(DetectedVehicle('L1', 20, 0.),))
   rail = build_cluster_scene(state, usb_drive=True).planned_path[-1]
   assert rail.left[-1].y > 80
+
+def test_usb_bsd_flash_needs_signal_or_lane_change_on_the_same_side():
+  from openpilot.selfdrive.carrot.cluster.modern_usb import bsd_flash_wanted
+  base = replace(_cluster_state(), right_blindspot=True, left_signal=False, right_signal=False,
+                 lane_change=None, lane_change_phase="idle")
+  assert not bsd_flash_wanted(base)
+  assert bsd_flash_wanted(replace(base, right_signal=True))
+  assert not bsd_flash_wanted(replace(base, left_signal=True))
+  assert not bsd_flash_wanted(replace(base, left_signal=True, right_signal=True))
+  assert bsd_flash_wanted(replace(base, lane_change="right", lane_change_phase="preparing"))
+  assert not bsd_flash_wanted(replace(base, lane_change="left", lane_change_phase="changing"))
+  assert not bsd_flash_wanted(replace(base, right_blindspot=False, right_signal=True))

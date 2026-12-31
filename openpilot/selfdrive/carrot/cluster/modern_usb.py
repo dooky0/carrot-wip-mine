@@ -29,6 +29,15 @@ INK = (6, 10, 14)
 FONT_DIR = Path(__file__).parent / "assets/fonts"
 
 
+def bsd_flash_wanted(state) -> bool:
+    """Flash only when the driver is moving towards a side where BSD sees a car."""
+    hazard = state.left_signal and state.right_signal
+    changing = state.lane_change if state.lane_change_phase in ("preparing", "changing") else None
+    return any(blindspot and ((signal and not hazard) or changing == side)
+               for side, blindspot, signal in (("left", state.left_blindspot, state.left_signal),
+                                              ("right", state.right_blindspot, state.right_signal)))
+
+
 def lead_text_color(vehicle, ego_kph):
     """C4 lead_box::LeadLevel, in metres and seconds."""
     distance = vehicle.longitudinal_m
@@ -198,8 +207,8 @@ def renderer_for(base, *, live=False):
                 self._usb_drive = False
 
         def _draw_side_warnings(self, state):
-            # Flashing red glow around the whole driving panel while BSD sees a car.
-            if not (state.left_blindspot or state.right_blindspot):
+            # Flashing red glow while signalling or changing lanes towards a BSD car.
+            if not bsd_flash_wanted(state):
                 return
             width, height, glow = int(cr.NAVI_LIVE_PANEL_X), int(cr.DESIGN_HEIGHT), BSD_GLOW_WIDTH
             lit = (time.monotonic() * BSD_FLASH_HZ) % 1. < .5
