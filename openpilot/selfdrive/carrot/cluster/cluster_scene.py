@@ -1562,6 +1562,81 @@ def model_path_centerline(
     return tuple(points) if len(points) >= 2 else ()
 
 
+USB_PATH_GREEN = (0, 214, 72)
+USB_PATH_GREEN_RAIL = (64, 255, 120)
+USB_PATH_ALERT = (232, 24, 40)
+USB_PATH_ALERT_RAIL = (255, 72, 72)
+USB_PATH_RAIL_WIDTH_M = 0.045 * 1.5
+USB_PATH_GRADIENT_BANDS = 14  # across the whole width
+USB_EGO_LANE_WIDTH_SCALE = 1.5
+USB_EGO_LANE_THICKNESS_M = 0.09
+USB_EGO_LANE_SIDE_COLOR = (105, 108, 116, 255)
+
+
+def usb_path_gradient_strips(body: MeshStrip, tint: tuple[int, int, int], strength: float) -> tuple[MeshStrip, ...]:
+    """Bands that are dense at both edges and light at the centre."""
+    def line(t: float) -> tuple[Vec3, ...]:
+        return tuple(Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z)
+                     for a, b in zip(body.left, body.right, strict=True))
+
+    lines = [line(i / USB_PATH_GRADIENT_BANDS) for i in range(USB_PATH_GRADIENT_BANDS + 1)]
+    strips = []
+    for i in range(USB_PATH_GRADIENT_BANDS):
+        edge = abs((i + 0.5) / USB_PATH_GRADIENT_BANDS * 2.0 - 1.0)  # 0 centre, 1 edge
+        alpha = int((40 + 170 * edge ** 1.6) * strength)
+        strips.append(MeshStrip(lines[i], lines[i + 1], (*tint, alpha)))
+    return tuple(strips)
+
+
+def usb_ego_lane_solid(strip: MeshStrip, offset: float) -> tuple[MeshStrip, MeshStrip]:
+    """Inner side wall and raised top face of one ego lane marking."""
+    def raised(points: tuple[Vec3, ...]) -> tuple[Vec3, ...]:
+        return tuple(Vec3(p.x, p.y, p.z + USB_EGO_LANE_THICKNESS_M) for p in points)
+
+    top_left, top_right = raised(strip.left), raised(strip.right)
+    # Point order matters: the triangle strip is back-face culled.
+    wall = (MeshStrip(top_right, strip.right, USB_EGO_LANE_SIDE_COLOR, strip.x_offset_m) if offset < 0
+            else MeshStrip(strip.left, top_left, USB_EGO_LANE_SIDE_COLOR, strip.x_offset_m))
+    return wall, MeshStrip(top_left, top_right, strip.color, strip.x_offset_m)
+
+
+def usb_lane_center_lateral(state: ClusterUiState, forward_m: float) -> float | None:
+    """Middle of the two ego lane lines at a distance ahead, if the model has both."""
+    values = []
+    for marking in state.lanes:
+        if abs(abs(marking.offset) - 0.5) > BSD_LANE_MARKING_MATCH_TOLERANCE:
+            continue
+        for a, b in zip(marking.model_points, marking.model_points[1:]):
+            if a.forward_m <= forward_m <= b.forward_m and b.forward_m > a.forward_m:
+                t = (forward_m - a.forward_m) / (b.forward_m - a.forward_m)
+                values.append(a.lateral_m + (b.lateral_m - a.lateral_m) * t + marking.model_lateral_shift_m)
+                break
+    return sum(values) / len(values) if len(values) == 2 else None
+
+
+def usb_extend_path(state: ClusterUiState, points: tuple[Vec3, ...]) -> tuple[Vec3, ...]:
+    """Run the path on to where the lane lines are drawn, following the lane's curve."""
+    if len(points) < 2:
+        return points
+    lane_ends = [m.model_points[-1].forward_m for m in state.lanes if m.visible and m.model_points]
+    end_m = min(ROAD_FAR_M, render_scene_forward_m(max(lane_ends), state)) if lane_ends else ROAD_FAR_M
+    last, before = points[-1], points[-2]
+    if end_m <= last.y + 0.1:
+        return points
+    slope = (last.x - before.x) / max(last.y - before.y, 1e-3)
+    scale = longitudinal_render_distance_scale(state)
+    anchor = usb_lane_center_lateral(state, render_relative_forward_m_from_scene(last.y, scale))
+    extended = list(points)
+    x_m, y_m = last.x, last.y
+    while y_m < end_m - 0.1:
+        next_y = min(end_m, y_m + 4.0)
+        center = usb_lane_center_lateral(state, render_relative_forward_m_from_scene(next_y, scale))
+        x_m = last.x + center - anchor if center is not None and anchor is not None else x_m + slope * (next_y - y_m)
+        y_m = next_y
+        extended.append(Vec3(x_m, y_m, last.z))
+    return tuple(extended)
+
+
 def planned_path_strips(
     state: ClusterUiState,
     lane_width_m: float,
@@ -1573,10 +1648,10 @@ def planned_path_strips(
     if clean_ui_enabled():
         return clean_planned_path_strips(state, lane_width_m, blockers, theme)  # EV6 HUD patch v8
     profile_stage = profile_scene_start(profile_add)
-    points = model_path_centerline(state, lane_width_m, blockers)
+    points = model_path_centerline(state, lane_width_m, () if usb_drive else blockers)
     model_driven = bool(points)
     if not points:
-        end_m = planned_path_end_m(state, blockers)
+        end_m = planned_path_end_m(state, () if usb_drive else blockers)
         steps = max(4, int(PLANNED_PATH_FALLBACK_STEPS * (end_m - PATH_START_M) / (PATH_END_M - PATH_START_M)))
         centerline: list[Vec3] = []
         for forward_m in sample_range(PATH_START_M, end_m, steps):
@@ -1593,14 +1668,19 @@ def planned_path_strips(
 
     profile_stage = profile_scene_start(profile_add)
     if usb_drive:
+        points = usb_extend_path(state, points)
         # C4 PathSurface uses a 0.98 m band scaled by camera lift. No legacy
         # confidence band, speed bars or center stripe on top of this path.
         width = 2.0 * (1.22 / 3.0 + 0.5) * 0.98
-        tint = (245, 138, 69) if state.lfa_active else (212, 207, 197)
+        alert = state.left_blindspot or state.right_blindspot
+        tint = USB_PATH_ALERT if alert else USB_PATH_GREEN
         body, = cached_strips_from_centerline_width_specs(
-            points, ((width, (*tint, 46 if state.lfa_active else 23), PATH_BODY_LAYER_M),))
-        rail = (*tint, 215 if state.lfa_active else 155)
-        return (body, strip_from_centerline(body.left, 0.045, rail), strip_from_centerline(body.right, 0.045, rail))
+            points, ((width, (*tint, 255), PATH_BODY_LAYER_M),))
+        rail = (*(USB_PATH_ALERT_RAIL if alert else USB_PATH_GREEN_RAIL), 255)
+        # The two rails stay last: the renderer builds the BSD barrier on them.
+        return (*usb_path_gradient_strips(body, tint, 1.0 if state.lfa_active or alert else 0.65),
+                strip_from_centerline(body.left, USB_PATH_RAIL_WIDTH_M, rail),
+                strip_from_centerline(body.right, USB_PATH_RAIL_WIDTH_M, rail))
 
     path_specs: list[tuple[float, Color, float]] = [(0.86, theme.path_shadow, PATH_SHADOW_LAYER_M)]
     if model_driven:
@@ -3755,6 +3835,7 @@ def build_cluster_scene(
 
     profile_stage = profile_scene_start(profile_add)
     lane_strips: list[MeshStrip] = []
+    ego_lane_solids: list[MeshStrip] = []
     lane_model_ms = 0.0
     lane_offset_ms = 0.0
     lane_collect_ms = 0.0
@@ -3765,14 +3846,16 @@ def build_cluster_scene(
     for marking in state.lanes:
         if not marking.visible:
             continue
+        ego_line = usb_drive and abs(abs(marking.offset) - 0.5) <= BSD_LANE_MARKING_MATCH_TOLERANCE
+        width_px = marking.width * USB_EGO_LANE_WIDTH_SCALE if ego_line else marking.width
         marking_specs = (
             (
-                marking.width + LANE_MARKING_BORDER_EXTRA_WIDTH_PX,
+                width_px + LANE_MARKING_BORDER_EXTRA_WIDTH_PX,
                 theme.lane_marking_border,
                 LANE_MARKING_SHADOW_HEIGHT_M,
             ),
             (
-                marking.width,
+                width_px,
                 rgba(lane_marking_color_for_state(marking, bsd_marking_offsets, corner_offsets)),
                 LANE_MARKING_HEIGHT_M,
             ),
@@ -3810,6 +3893,9 @@ def build_cluster_scene(
         profile_step = profile_scene_start(profile_add)
         backing_strips, foreground_strips = strip_groups
         lane_strips.extend(backing_strips)
+        if ego_line:
+            for strip in foreground_strips:
+                ego_lane_solids.extend(usb_ego_lane_solid(strip, marking.offset))
         lane_strips.extend(foreground_strips)
         if profile_add is not None:
             lane_collect_ms += (time.perf_counter() - profile_step) * 1000.0
@@ -3817,7 +3903,8 @@ def build_cluster_scene(
     profile_scene_add_elapsed(profile_add, "scene.build.lane_markings.offset", lane_offset_ms)
     profile_scene_add_elapsed(profile_add, "scene.build.lane_markings.collect", lane_collect_ms)
     profile_merge = profile_scene_start(profile_add)
-    lane_markings = merge_mesh_strips_by_style(lane_strips)
+    # Appended after merging so the raised faces always paint over the flat marking.
+    lane_markings = (*merge_mesh_strips_by_style(lane_strips), *ego_lane_solids)
     profile_scene_add(profile_add, "scene.build.lane_markings.merge", profile_merge)
     profile_scene_add(profile_add, "scene.build.lane_markings", profile_stage)
 

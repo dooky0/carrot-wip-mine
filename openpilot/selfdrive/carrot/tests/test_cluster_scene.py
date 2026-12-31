@@ -1108,11 +1108,15 @@ def test_usb_lead_colors_follow_c4_distance_and_closing_time(distance, relative,
   assert lead_text_color(vehicle, 108.) == color
 
 
-def test_usb_drive_path_has_only_the_c4_band_and_two_edges():
+def test_usb_drive_path_has_gradient_bands_two_edges_and_turns_red_for_bsd():
   state = _cluster_state(model_path=tuple(ModelPathPoint(i, 0.) for i in range(60)), lfa_active=True)
-  body, left, right = build_cluster_scene(state, usb_drive=True).planned_path
-  assert body.right[0].x - body.left[0].x == pytest.approx(2 * (.5 + 1.22 / 3.) * .98)
+  *bands, left, right = build_cluster_scene(state, usb_drive=True).planned_path
+  assert bands[-1].right[0].x - bands[0].left[0].x == pytest.approx(2 * (.5 + 1.22 / 3.) * .98)
+  assert bands[0].color[3] > bands[len(bands) // 2].color[3]
+  assert left.color[1] > left.color[0]
   assert all(a.x < 0 and b.x > 0 for a, b in zip(left.right, right.left, strict=True))
+  alert = build_cluster_scene(replace(state, right_blindspot=True), usb_drive=True).planned_path
+  assert alert[-1].color[0] > alert[-1].color[1]
   assert cluster_scene_state_key(state) != cluster_scene_state_key(replace(state, lfa_active=False))
 
 
@@ -1127,3 +1131,11 @@ def test_usb_signal_disc_and_ring_share_center(monkeypatch):
     monkeypatch.setattr(cluster_renderer.rl, name, lambda c, *_: centers.append((c.x, c.y)))
   renderer_for(ClusterUiRenderer)()._draw_signal_lamp(2)
   assert len(centers) == 3 and len(set(centers)) == 1
+
+def test_usb_path_reaches_the_lane_end_past_a_lead_vehicle():
+  path = tuple(ModelPathPoint(i, 0.) for i in range(30))
+  lanes = tuple(LaneMarking(o, model_points=tuple(ModelPathPoint(i, o * 3.6) for i in range(0, 120, 5))) for o in (-.5, .5))
+  state = _cluster_state(model_path=path, lanes=lanes, lfa_active=True, camera_view_mode=2,
+                         detected_vehicles=(DetectedVehicle('L1', 20, 0.),))
+  rail = build_cluster_scene(state, usb_drive=True).planned_path[-1]
+  assert rail.left[-1].y > 80

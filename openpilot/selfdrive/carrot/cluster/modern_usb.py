@@ -10,6 +10,17 @@ WHITE = (247, 245, 242)
 GREEN = (82, 242, 154)
 GOLD = (245, 200, 76)
 DANGER = (240, 56, 78)
+HORIZON_DROP = 50           # design px (canvas 1920x480)
+LEAD_FONT_SIZE = 37         # original lead text size
+METRIC_GAP = 2
+DIGIT_HEIGHT = .73          # visible digit height / font size
+BARRIER_LIFT_M = .2         # gap between the road and the barrier
+BSD_FLASH_HZ = 2.0
+BSD_GLOW_WIDTH = 48
+BARRIER_HEIGHT_M = .65
+CHEVRON_SPACING_M = 3.0
+CHEVRON_LENGTH_M = .9
+CHEVRON_RANGE_M = (4.0, 90.0)
 ENGAGED = (240, 130, 62)
 DIM = (154, 148, 138)
 MUTED = (170, 182, 198)
@@ -36,6 +47,108 @@ def renderer_for(base, *, live=False):
     class DriveRenderer(base):
         _ego_kph = 0.
         _faces = None
+        _chevron_phase = 0.
+        _chevron_time = None
+
+        def _camera_overlay_projection(self, state):
+            projection = super()._camera_overlay_projection(state)
+            if projection is None or not self._usb_drive:
+                return projection
+            # Screen position of the point straight ahead at infinity.
+            row_x, row_y, row_z = projection.view_from_road
+            if row_z[0] <= 1e-3:
+                return projection
+            cam_x = projection.focal_length * row_x[0] / row_z[0] + projection.camera_width * .5
+            cam_y = projection.focal_length * row_y[0] / row_z[0] + projection.camera_height * .5
+            dest = projection.dest
+            scale_y = self.height / cr.DESIGN_HEIGHT
+            vx = projection.video_tx + projection.zoom * cam_x
+            vy = projection.video_ty + projection.zoom * cam_y + HORIZON_DROP * scale_y
+            # Zoom in only if moving down would otherwise uncover the top edge.
+            zoom = max(projection.zoom, (vy - dest.y) / max(cam_y, 1.))
+            width, height = projection.camera_width * zoom, projection.camera_height * zoom
+            tx = min(dest.x, max(dest.x + dest.width - width, vx - zoom * cam_x))
+            ty = vy - zoom * cam_y
+            return replace(projection, zoom=zoom, video_tx=tx, video_ty=ty,
+                           video_dest=rl.Rectangle(tx, ty, width, height))
+
+        def _draw_camera_projected_overlay(self, scene, state, projection=None):
+            if projection is None:
+                projection = self._camera_overlay_projection(state)
+            if (not self._usb_drive or projection is None
+                    or not (state.left_blindspot or state.right_blindspot) or len(scene.planned_path) < 2):
+                return super()._draw_camera_projected_overlay(scene, state, projection)
+            # Road first, then the barrier, then vehicles and their text on top.
+            super()._draw_camera_projected_overlay(replace(scene, radar_points=(), vehicles=()), state, projection)
+            self._draw_bsd_barriers(scene, state, projection)
+            super()._draw_camera_projected_overlay(
+                replace(scene, road_edges=(), highlight_lanes=(), lane_markings=(), planned_path=()), state, projection)
+
+        def _draw_bsd_barriers(self, scene, state, projection):
+            now = time.monotonic()
+            elapsed = 0. if self._chevron_time is None else min(now - self._chevron_time, .2)
+            self._chevron_time = now
+            flow_mps = min(14., max(4., state.speed_kph / 3.6))
+            self._chevron_phase = (self._chevron_phase + elapsed * flow_mps) % CHEVRON_SPACING_M
+            dest = projection.dest
+            rl.begin_scissor_mode(int(dest.x), int(dest.y), int(dest.width), int(dest.height))
+            try:
+                for active, rail in ((state.left_blindspot, scene.planned_path[-2]),
+                                     (state.right_blindspot, scene.planned_path[-1])):
+                    if active:
+                        self._draw_barrier(rail, scene.scene_shift_x_m + rail.x_offset_m, projection)
+            finally:
+                rl.end_scissor_mode()
+
+        def _draw_barrier(self, rail, shift, projection):
+            base = [cr.Vec3((a.x + b.x) * .5, (a.y + b.y) * .5, a.z) for a, b in zip(rail.left, rail.right)]
+
+            # Keep points below the screen edge, or the nearest wall piece leaves a hole.
+            # The caller's scissor still clips the drawing to the camera view.
+            unclipped = replace(projection, dest=rl.Rectangle(-4000, -4000, 12000, 12000))
+
+            def screen(point, lift):
+                xy = self._camera_overlay_screen_xy(cr.Vec3(point.x, point.y, point.z + BARRIER_LIFT_M + lift), unclipped, shift)
+                return None if xy is None else rl.Vector2(*xy)
+
+            def quad(a, b, c, d, color):
+                for p, q, r in ((a, b, c), (a, c, d), (a, c, b), (a, d, c)):  # either winding
+                    rl.draw_triangle(p, q, r, color)
+
+            # Translucent wall that fades upwards, with a bright top edge.
+            bands = 5
+            for p0, p1 in zip(base, base[1:]):
+                for i in range(bands):
+                    lo, hi = BARRIER_HEIGHT_M * i / bands, BARRIER_HEIGHT_M * (i + 1) / bands
+                    corners = (screen(p0, lo), screen(p1, lo), screen(p1, hi), screen(p0, hi))
+                    if all(c is not None for c in corners):
+                        quad(*corners, rl_color(DANGER, 55 - i * 9))
+                top0, top1 = screen(p0, BARRIER_HEIGHT_M), screen(p1, BARRIER_HEIGHT_M)
+                if top0 is not None and top1 is not None:
+                    rl.draw_line_ex(top0, top1, 3., rl_color((255, 150, 150), 150))
+
+            def at(forward):
+                for p0, p1 in zip(base, base[1:]):
+                    if p0.y <= forward <= p1.y and p1.y > p0.y:
+                        t = (forward - p0.y) / (p1.y - p0.y)
+                        return cr.Vec3(p0.x + (p1.x - p0.x) * t, forward, p0.z)
+                return None
+
+            # Chevrons on the wall, pointing and flowing in the driving direction.
+            forward = base[0].y + CHEVRON_RANGE_M[0] + self._chevron_phase
+            end = base[0].y + CHEVRON_RANGE_M[1]
+            while forward < end:
+                tail, tip = at(forward), at(forward + CHEVRON_LENGTH_M)
+                if tail is not None and tip is not None:
+                    upper = screen(tail, BARRIER_HEIGHT_M * .9)
+                    middle = screen(tip, BARRIER_HEIGHT_M * .5)
+                    lower = screen(tail, BARRIER_HEIGHT_M * .1)
+                    if upper is not None and middle is not None and lower is not None:
+                        thick = max(2., min(14., abs(lower.y - upper.y) * .13))
+                        for a, b in ((upper, middle), (middle, lower)):
+                            rl.draw_line_ex(a, b, thick, rl_color(WHITE, 225))
+                        rl.draw_circle_v(middle, thick * .5, rl_color(WHITE, 225))
+                forward += CHEVRON_SPACING_M
 
         def open(self, *args, **kwargs):
             result = super().open(*args, **kwargs)
@@ -85,16 +198,16 @@ def renderer_for(base, *, live=False):
                 self._usb_drive = False
 
         def _draw_side_warnings(self, state):
-            # Keep the warning on the driving panel even when its map swaps sides.
-            width = cr.NAVI_LIVE_PANEL_X
-            for i, active in enumerate((state.left_blindspot, state.right_blindspot)):
-                if not active:
-                    continue
-                color = DANGER if state.blindspot_confirmed[i] else GOLD
-                bright, clear = rl_color(color, 155), rl_color(color, 0)
-                rl.draw_rectangle_gradient_h(width - 48 if i else 0, 0, 48, cr.DESIGN_HEIGHT,
-                                             clear if i else bright, bright if i else clear)
-                rl.draw_rectangle(width - 5 if i else 0, 0, 5, cr.DESIGN_HEIGHT, rl_color(color))
+            # Flashing red glow around the whole driving panel while BSD sees a car.
+            if not (state.left_blindspot or state.right_blindspot):
+                return
+            width, height, glow = int(cr.NAVI_LIVE_PANEL_X), int(cr.DESIGN_HEIGHT), BSD_GLOW_WIDTH
+            lit = (time.monotonic() * BSD_FLASH_HZ) % 1. < .5
+            bright, clear = rl_color(DANGER, 210 if lit else 45), rl_color(DANGER, 0)
+            rl.draw_rectangle_gradient_h(0, 0, glow, height, bright, clear)
+            rl.draw_rectangle_gradient_h(width - glow, 0, glow, height, clear, bright)
+            rl.draw_rectangle_gradient_v(0, 0, width, glow, bright, clear)
+            rl.draw_rectangle_gradient_v(0, height - glow, width, glow, clear, bright)
 
         def _draw_signal_lamp(self, state):
             from openpilot.selfdrive.carrot.signal_display import display_requested, signal_display_status
@@ -304,30 +417,62 @@ def renderer_for(base, *, live=False):
             self._type(label, cx, cy + 37, 21, color, align=.5)
 
         def _camera_vehicle_metric(self, vehicle, radar_info_mode, marker, ring_base, lead_one, lead_two):
-            if not (self._usb_drive and cr.vehicle_has_lead_one_metrics(vehicle) and not vehicle.cut_in):
+            if not self._usb_drive:
                 return super()._camera_vehicle_metric(vehicle, radar_info_mode, marker, ring_base, lead_one, lead_two)
+            lead = cr.vehicle_has_lead_one_metrics(vehicle) and not vehicle.cut_in
             stopped = cr.camera_overlay_vehicle_is_stopped(vehicle)
-            if not stopped and not cr.radar_info_shows_vehicle(radar_info_mode):
-                return None
-            x = marker.x + marker.width * .5
-            lines = []
-            if not stopped and vehicle.absolute_speed_kph is not None:
+            texts = []
+            if vehicle.label and (vehicle.primary or vehicle.cut_in):
+                name = vehicle.label.upper()
+                if not (name.startswith(("L1", "L2")) or "CUT-IN" in name):
+                    texts.append(vehicle.label)
+            if (stopped or cr.radar_info_shows_distance(radar_info_mode)) and vehicle.longitudinal_m is not None:
+                texts.append(cr.format_radar_distance(vehicle.longitudinal_m, self.is_metric))
+            if not stopped and cr.radar_info_shows_speed(radar_info_mode) and vehicle.absolute_speed_kph is not None:
                 speed = cr.display_speed(vehicle.absolute_speed_kph, self.is_metric)
-                lines.append(cr.VehicleMetricLine(f"{speed:.0f} {cr.speed_unit(self.is_metric)}", x, marker.y - 24, 37))
-            if vehicle.longitudinal_m is not None:
-                distance = cr.format_radar_distance(vehicle.longitudinal_m, self.is_metric)
-                lines.append(cr.VehicleMetricLine(distance, x, marker.y + marker.height + 25, 39))
-            return cr.VehicleMetricLabel(vehicle, tuple(lines), lead_text_color(vehicle, self._ego_kph), 1.5) if lines else None
+                texts.append(f"{speed:.0f} {cr.speed_unit(self.is_metric)}")
+            if not texts:
+                return None
+            size = LEAD_FONT_SIZE if lead else 17 if vehicle.primary or vehicle.cut_in else 15
+            half, step = size * DIGIT_HEIGHT * .5, size * DIGIT_HEIGHT + METRIC_GAP
+            if lead:  # directly above the lead vehicle
+                first = marker.y - METRIC_GAP - half - step * (len(texts) - 1)
+            else:  # directly below every other track
+                first = marker.y + marker.height + METRIC_GAP + half
+            x = marker.x + marker.width * .5
+            lines = tuple(cr.VehicleMetricLine(text, x, first + i * step, size) for i, text in enumerate(texts))
+            color = lead_text_color(vehicle, self._ego_kph) if lead else (*ring_base[:3], 240)
+            return cr.VehicleMetricLabel(vehicle, lines, color, 1.5)
+
+        def _draw_camera_overlay_radar_point(self, point, projection, scene_shift_x_m, radar_info_mode):
+            if not self._usb_drive:
+                return super()._draw_camera_overlay_radar_point(point, projection, scene_shift_x_m, radar_info_mode)
+            center = cr.Vec3(point.center.x, point.center.y + cr.RADAR_TO_CAMERA_M, point.center.z)
+            screen = self._camera_overlay_screen_xy(center, projection, scene_shift_x_m)
+            if screen is None:
+                return
+            radius = max(2.5, min(5.0, 40.0 / max(6.0, abs(point.longitudinal_m))))
+            rl.draw_rectangle_rec(rl.Rectangle(screen[0] - radius, screen[1] - radius, radius * 2, radius * 2),
+                                  rl_color(point.color, 225))
+            if not cr.radar_info_shows_radar_points(radar_info_mode):
+                return
+            texts = []
+            if cr.radar_info_shows_distance(radar_info_mode):
+                texts.append(cr.format_radar_distance(point.longitudinal_m, self.is_metric))
+            if point.absolute_speed_kph is not None:
+                speed = cr.display_speed(point.absolute_speed_kph, self.is_metric)
+                texts.append(f"{speed:.0f} {cr.speed_unit(self.is_metric)}")
+            size = 15
+            first = screen[1] + radius + METRIC_GAP + size * DIGIT_HEIGHT * .5
+            for i, text in enumerate(texts):
+                self._draw_world_label_text(text, screen[0], first + i * (size * DIGIT_HEIGHT + METRIC_GAP),
+                                            size, (*cr.WHITE[:3], 220), anchor="center")
 
         def _draw_vehicle_metric_labels(self, labels, bounds=None):
             if self._usb_drive and bounds is None:
-                labels = [
-                    replace(label, color=lead_text_color(label.vehicle, self._ego_kph), lines=tuple(
-                        replace(line, size=37, y=label.lines[-1].y - 8 - i * 40)
-                        for i, line in enumerate(label.lines)))
-                    if cr.vehicle_has_lead_one_metrics(label.vehicle) and not label.vehicle.cut_in else label
-                    for label in labels
-                ]
+                labels = [replace(label, color=lead_text_color(label.vehicle, self._ego_kph))
+                          if cr.vehicle_has_lead_one_metrics(label.vehicle) and not label.vehicle.cut_in else label
+                          for label in labels]
             return super()._draw_vehicle_metric_labels(labels, bounds)
 
         def _draw_center_clock(self, state, **kwargs):
